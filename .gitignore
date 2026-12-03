@@ -5,3 +5,8 @@ coverage/
 .DS_Store
 *.log
 .netlify/
+test-results/
+playwright-report/
+e2e/results/
+clients/java/target/
+k6-summary.json
