@@ -1,0 +1,12 @@
+{
+  "name": "nekobet-acceptance",
+  "version": "1.0.0",
+  "private": true,
+  "description": "End-to-end acceptance tests of the cashier and admin flows, run in a real browser with Playwright",
+  "scripts": {
+    "test": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.2"
+  }
+}

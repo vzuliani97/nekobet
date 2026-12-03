@@ -1,0 +1,172 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  NekoBet sale events on AWS: the API publishes SaleConfirmed and SaleRefunded to an EventBridge bus, a rule
+  routes them to an SQS queue for downstream consumers (accounting, notifications), and a customer managed
+  KMS key encrypts the queues. Validated in CI with cfn-lint and Checkov; never deployed, to avoid costs.
+
+Parameters:
+  Environment:
+    Type: String
+    AllowedValues: [staging, production]
+    Default: staging
+    Description: Suffix for resource names, so both environments can live in one account.
+  MessageRetentionSeconds:
+    Type: Number
+    Default: 345600
+    MinValue: 60
+    MaxValue: 1209600
+    Description: How long an unprocessed sale event stays in the queue (default 4 days).
+
+Resources:
+  # One customer managed key for every queue of this stack. Rotation is yearly and automatic; the key
+  # policy lets EventBridge and SQS use it only on behalf of this account.
+  SaleEventsKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: !Sub "NekoBet ${Environment} sale events (SQS server-side encryption)"
+      EnableKeyRotation: true
+      PendingWindowInDays: 30
+      KeySpec: SYMMETRIC_DEFAULT
+      KeyUsage: ENCRYPT_DECRYPT
+      KeyPolicy:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AccountAdministration
+            Effect: Allow
+            Principal:
+              AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root"
+            Action: "kms:*"
+            Resource: "*"
+          - Sid: EventBridgeCanEncryptForTheQueue
+            Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action:
+              - kms:GenerateDataKey
+              - kms:Decrypt
+            Resource: "*"
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+          - Sid: SqsUsesTheKeyInThisAccount
+            Effect: Allow
+            Principal:
+              Service: sqs.amazonaws.com
+            Action:
+              - kms:GenerateDataKey
+              - kms:Decrypt
+            Resource: "*"
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Tags:
+        - Key: app
+          Value: nekobet
+
+  SaleEventsKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub "alias/nekobet-${Environment}-sale-events"
+      TargetKeyId: !Ref SaleEventsKey
+
+  SaleEventsBus:
+    Type: AWS::Events::EventBus
+    Properties:
+      Name: !Sub "nekobet-${Environment}-sales"
+
+  # Messages that consumers fail to process five times land here instead of blocking the queue.
+  SaleEventsDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "nekobet-${Environment}-sale-events-dlq"
+      KmsMasterKeyId: !Ref SaleEventsKey
+      KmsDataKeyReusePeriodSeconds: 300
+      MessageRetentionPeriod: 1209600
+
+  SaleEventsQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "nekobet-${Environment}-sale-events"
+      KmsMasterKeyId: !Ref SaleEventsKey
+      KmsDataKeyReusePeriodSeconds: 300
+      MessageRetentionPeriod: !Ref MessageRetentionSeconds
+      VisibilityTimeout: 60
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt SaleEventsDeadLetterQueue.Arn
+        maxReceiveCount: 5
+
+  SaleEventsRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: Confirmed and refunded sales go to the sale events queue.
+      EventBusName: !Ref SaleEventsBus
+      State: ENABLED
+      EventPattern:
+        source: [nekobet.sales]
+        detail-type: [SaleConfirmed, SaleRefunded]
+      Targets:
+        - Id: sale-events-queue
+          Arn: !GetAtt SaleEventsQueue.Arn
+          DeadLetterConfig:
+            Arn: !GetAtt SaleEventsDeadLetterQueue.Arn
+          RetryPolicy:
+            MaximumRetryAttempts: 10
+            MaximumEventAgeInSeconds: 3600
+
+  # Only this rule may send to the queues: no other bus, account or principal.
+  SaleEventsQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref SaleEventsQueue
+        - !Ref SaleEventsDeadLetterQueue
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: OnlyTheSaleEventsRuleSends
+            Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sqs:SendMessage
+            Resource:
+              - !GetAtt SaleEventsQueue.Arn
+              - !GetAtt SaleEventsDeadLetterQueue.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !GetAtt SaleEventsRule.Arn
+          - Sid: DenyUnencryptedTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "sqs:*"
+            Resource:
+              - !GetAtt SaleEventsQueue.Arn
+              - !GetAtt SaleEventsDeadLetterQueue.Arn
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+  # The API's role (EKS IRSA or ECS task role) gets only PutEvents on this bus.
+  PublishSaleEventsPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: Lets the NekoBet API publish sale events to its bus and nothing else.
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: events:PutEvents
+            Resource: !GetAtt SaleEventsBus.Arn
+
+Outputs:
+  EventBusName:
+    Value: !Ref SaleEventsBus
+  SaleEventsQueueUrl:
+    Value: !Ref SaleEventsQueue
+  DeadLetterQueueUrl:
+    Value: !Ref SaleEventsDeadLetterQueue
+  KeyArn:
+    Value: !GetAtt SaleEventsKey.Arn
+  PublishPolicyArn:
+    Value: !Ref PublishSaleEventsPolicy
