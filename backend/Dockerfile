@@ -21,6 +21,8 @@ RUN npm run build
 FROM node:24-alpine AS production
 ENV NODE_ENV=production
 WORKDIR /app
+# Pick up Alpine security fixes (e.g. OpenSSL) released after the base image was built.
+RUN apk upgrade --no-cache
 COPY package*.json ./
 # The runtime only needs node: removing the package managers drops their bundled
 # dependencies, which scanners otherwise report as vulnerabilities in the image.

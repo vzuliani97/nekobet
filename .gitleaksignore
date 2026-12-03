@@ -1,0 +1,2 @@
+# False positive: a SonarCloud project key ("owner_repo"), not a credential. The key was changed in the next commit.
+214e52d92505470a926394da6d102e07a0235384:sonar-project.properties:generic-api-key:4
