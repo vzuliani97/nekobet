@@ -8,6 +8,7 @@ Every change goes through the same gates, in GitHub Actions (`.github/workflows/
 | Integration tests | Jest + Supertest against PostgreSQL 16 | Any failing test (45 tests: concurrency, idempotency, refunds, HMAC, roles) |
 | Contract tests | Shared vectors in `backend/test/contracts/` | The TypeScript API or the Java client signs any vector differently |
 | Java client | JUnit 4, Maven | Any failing test (8 tests, including a local HTTP server that verifies signatures) |
+| Sale events consumer | pytest, ruff | Any failing test (18 tests: exactly-once ledger, duplicates, poison messages, partial batch failures, validation) |
 | End-to-end acceptance | Playwright, Chromium | Any Given / When / Then scenario of the cashier or administrator fails (6 scenarios) |
 | Performance | k6 | Errors ≥ 1%, sale latency p95 ≥ 500 ms or p99 ≥ 1 s, any check below 99%, any duplicate sale from concurrent retries |
 | Code quality | SonarQube (`sonar-project.properties`) | The quality gate fails (bugs, vulnerabilities, unreviewed hotspots, coverage or duplication on new code) |
@@ -37,6 +38,10 @@ Two scenarios at once for 30 seconds: 20 new sales per second, and bursts of 10 
 ## Sale events on AWS (`infra/cloudformation/sale-events.yaml`)
 
 A design for publishing confirmed and refunded sales to other systems: an EventBridge bus, a rule that sends `SaleConfirmed` and `SaleRefunded` to an SQS queue with a dead-letter queue, a customer managed KMS key with yearly rotation that encrypts both queues, a queue policy that only accepts that rule and TLS, and a managed policy that lets the API publish to the bus and nothing else. Like the Terraform design in OpsCircuit, it is validated in CI and has never been deployed, to avoid costs.
+
+## Sale events consumer (`consumers/sale_events`)
+
+A Python 3.13 Lambda that reads `SaleConfirmed` and `SaleRefunded` events from the SQS queue and keeps daily totals per point of sale in DynamoDB. SQS delivers at least once, so each event is applied in one DynamoDB transaction that records its id with `attribute_not_exists` and adds its amount to the day: a redelivered event cancels the transaction on that condition and is skipped as a duplicate, never counted twice. Malformed events and real errors are returned in `batchItemFailures`, so SQS retries only those records and moves them to the dead-letter queue after five attempts. The function, table and event source mapping are in the CloudFormation template; like the rest of it, never deployed.
 
 ## SonarQube setup
 

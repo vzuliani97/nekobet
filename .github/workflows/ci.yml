@@ -156,6 +156,25 @@ jobs:
       # unit tests check, so the Java signer and the TypeScript verifier cannot drift apart.
       - run: mvn -B -ntp verify
 
+  sale-events-consumer:
+    name: Sale events Lambda (Python, pytest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    defaults:
+      run:
+        working-directory: consumers/sale_events
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - run: pip install pytest==9.2.0 ruff==0.17.6
+      - name: Lint
+        run: ruff check .
+      # Exactly-once ledger updates, poison messages and partial batch failures against a fake DynamoDB.
+      - name: Unit tests
+        run: pytest -q
+
   iac:
     name: CloudFormation (cfn-lint, Checkov)
     runs-on: ubuntu-latest
@@ -216,7 +235,7 @@ jobs:
     name: Publish images to GHCR
     # Only after every check passed, and only for main: these images are what Argo CD deploys.
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [backend, frontend, integration, java-client, iac]
+    needs: [backend, frontend, integration, java-client, iac, sale-events-consumer]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

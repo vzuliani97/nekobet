@@ -107,6 +107,24 @@ stages:
               (cd backend && npm audit --omit=dev --audit-level=high)
               (cd frontend && npm audit --omit=dev --audit-level=high)
             displayName: Production dependencies (npm audit)
+      - job: python_consumer
+        displayName: Sale events Lambda (Python, pytest)
+        steps:
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: "3.13"
+          - script: |
+              pip install pytest==9.2.0 ruff==0.17.6
+              ruff check .
+              pytest -q --junitxml=results.xml
+            workingDirectory: consumers/sale_events
+            displayName: Lint and unit tests
+          - task: PublishTestResults@2
+            condition: always()
+            inputs:
+              testResultsFormat: JUnit
+              testResultsFiles: consumers/sale_events/results.xml
+              testRunTitle: Sale events consumer (pytest)
       - job: iac
         steps:
           - task: UsePythonVersion@0

@@ -10,3 +10,7 @@ playwright-report/
 e2e/results/
 clients/java/target/
 k6-summary.json
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+results.xml

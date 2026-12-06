@@ -1,8 +1,9 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
   NekoBet sale events on AWS: the API publishes SaleConfirmed and SaleRefunded to an EventBridge bus, a rule
-  routes them to an SQS queue for downstream consumers (accounting, notifications), and a customer managed
-  KMS key encrypts the queues. Validated in CI with cfn-lint and Checkov; never deployed, to avoid costs.
+  routes them to an SQS queue, a Python Lambda (consumers/sale_events) applies each event exactly once to a
+  DynamoDB ledger of daily totals per point of sale, and a customer managed KMS key encrypts the queues and the
+  table. Validated in CI with cfn-lint and Checkov; never deployed, to avoid costs.
 
 Parameters:
   Environment:
@@ -16,6 +17,13 @@ Parameters:
     MinValue: 60
     MaxValue: 1209600
     Description: How long an unprocessed sale event stays in the queue (default 4 days).
+  CodeBucket:
+    Type: String
+    Default: nekobet-artifacts
+    Description: S3 bucket holding the zipped consumer (consumers/sale_events/handler.py).
+  CodeKey:
+    Type: String
+    Default: sale-events/handler.zip
 
 Resources:
   # One customer managed key for every queue of this stack. Rotation is yearly and automatic; the key
@@ -50,6 +58,22 @@ Resources:
             Condition:
               StringEquals:
                 aws:SourceAccount: !Ref AWS::AccountId
+          - Sid: DynamoDBUsesTheKeyInThisAccount
+            Effect: Allow
+            Principal:
+              AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root"
+            Action:
+              - kms:Encrypt
+              - kms:Decrypt
+              - kms:ReEncrypt*
+              - kms:GenerateDataKey*
+              - kms:DescribeKey
+              - kms:CreateGrant
+            Resource: "*"
+            Condition:
+              StringEquals:
+                kms:ViaService: !Sub "dynamodb.${AWS::Region}.amazonaws.com"
+                kms:CallerAccount: !Ref AWS::AccountId
           - Sid: SqsUsesTheKeyInThisAccount
             Effect: Allow
             Principal:
@@ -147,6 +171,127 @@ Resources:
               Bool:
                 aws:SecureTransport: "false"
 
+  # Daily totals per point of sale (pk POS#<id>, sk DAY#<date>) and one item per applied event (pk EVENT#<id>),
+  # which is what makes redelivered events no-ops.
+  SaleLedgerTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub "nekobet-${Environment}-sale-ledger"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: pk
+          AttributeType: S
+        - AttributeName: sk
+          AttributeType: S
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+        - AttributeName: sk
+          KeyType: RANGE
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+        KMSMasterKeyId: !Ref SaleEventsKey
+      DeletionProtectionEnabled: true
+
+  SaleEventsConsumerLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/nekobet-${Environment}-sale-events-consumer"
+      RetentionInDays: 365
+      KmsKeyId: !GetAtt SaleEventsKey.Arn
+
+  # Least privilege: read and delete from its queue, write two kinds of items to its table, use the key, log.
+  SaleEventsConsumerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: consume-sale-events
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                  - sqs:GetQueueAttributes
+                Resource: !GetAtt SaleEventsQueue.Arn
+              - Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                Resource: !GetAtt SaleLedgerTable.Arn
+              - Effect: Allow
+                Action:
+                  - kms:Decrypt
+                  - kms:GenerateDataKey
+                Resource: !GetAtt SaleEventsKey.Arn
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt SaleEventsConsumerLogs.Arn
+              - Effect: Allow
+                Action:
+                  - xray:PutTraceSegments
+                  - xray:PutTelemetryRecords
+                Resource: "*"
+
+  SaleEventsConsumer:
+    Type: AWS::Lambda::Function
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV_AWS_117
+            comment: The function only talks to SQS, DynamoDB and KMS over their public AWS endpoints; a VPC adds NAT cost and no isolation here.
+    Properties:
+      FunctionName: !Sub "nekobet-${Environment}-sale-events-consumer"
+      Description: Applies SaleConfirmed and SaleRefunded events to the DynamoDB ledger exactly once.
+      Runtime: python3.13
+      Architectures: [arm64]
+      Handler: handler.lambda_handler
+      Code:
+        S3Bucket: !Ref CodeBucket
+        S3Key: !Ref CodeKey
+      Role: !GetAtt SaleEventsConsumerRole.Arn
+      MemorySize: 256
+      Timeout: 30
+      ReservedConcurrentExecutions: 5
+      KmsKeyArn: !GetAtt SaleEventsKey.Arn
+      LoggingConfig:
+        LogGroup: !Ref SaleEventsConsumerLogs
+        LogFormat: JSON
+      TracingConfig:
+        Mode: Active
+      DeadLetterConfig:
+        TargetArn: !GetAtt SaleEventsDeadLetterQueue.Arn
+      Environment:
+        Variables:
+          LEDGER_TABLE: !Ref SaleLedgerTable
+
+  # Batches of up to 10 events; ReportBatchItemFailures retries only the records the function names.
+  SaleEventsConsumerMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !GetAtt SaleEventsQueue.Arn
+      FunctionName: !Ref SaleEventsConsumer
+      BatchSize: 10
+      MaximumBatchingWindowInSeconds: 5
+      FunctionResponseTypes: [ReportBatchItemFailures]
+      ScalingConfig:
+        MaximumConcurrency: 5
+
   # The API's role (EKS IRSA or ECS task role) gets only PutEvents on this bus.
   PublishSaleEventsPolicy:
     Type: AWS::IAM::ManagedPolicy
@@ -168,5 +313,9 @@ Outputs:
     Value: !Ref SaleEventsDeadLetterQueue
   KeyArn:
     Value: !GetAtt SaleEventsKey.Arn
+  LedgerTableName:
+    Value: !Ref SaleLedgerTable
+  ConsumerFunctionName:
+    Value: !Ref SaleEventsConsumer
   PublishPolicyArn:
     Value: !Ref PublishSaleEventsPolicy
