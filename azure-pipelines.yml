@@ -1,0 +1,187 @@
+# Azure DevOps pipeline: the same gates as .github/workflows/ci.yml, for teams that build on Azure Pipelines.
+# Needs, in the Azure DevOps project:
+#   - a SonarQube service connection named "SonarQube" (Project settings > Service connections), and the
+#     SonarQube extension from the Visual Studio Marketplace installed in the organization;
+#   - Microsoft-hosted Ubuntu agents (Docker and Docker Compose are preinstalled).
+# Every stage must pass before the next one runs; any failed gate stops the pipeline.
+
+trigger:
+  branches:
+    include: [main]
+
+pr:
+  branches:
+    include: ["*"]
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  NODE_VERSION: "24.x"
+  BASE_URL: http://localhost:8081
+
+stages:
+  - stage: Build
+    displayName: Build and unit tests
+    jobs:
+      - job: backend
+        displayName: Backend (typecheck, unit tests with coverage, build)
+        steps:
+          - task: NodeTool@0
+            inputs:
+              versionSpec: $(NODE_VERSION)
+          - script: npm ci && npm run typecheck && npx jest --selectProjects unit --coverage --coverageReporters=lcov --coverageReporters=cobertura && npm run build
+            workingDirectory: backend
+            displayName: Typecheck, unit tests, build
+          - task: PublishCodeCoverageResults@2
+            inputs:
+              summaryFileLocation: backend/coverage/cobertura-coverage.xml
+          - publish: backend/coverage
+            artifact: backend-coverage
+
+      - job: frontend
+        displayName: Frontend (typecheck, build)
+        steps:
+          - task: NodeTool@0
+            inputs:
+              versionSpec: $(NODE_VERSION)
+          - script: npm ci && npm run build
+            workingDirectory: frontend
+            displayName: Typecheck and build
+
+      - job: java
+        displayName: Java partner client (JUnit, contract vectors)
+        steps:
+          - task: Maven@4
+            inputs:
+              mavenPomFile: clients/java/pom.xml
+              goals: verify
+              options: -B -ntp
+              javaHomeOption: JDKVersion
+              jdkVersionOption: "1.21"
+              publishJUnitResults: true
+              testResultsFiles: "**/surefire-reports/TEST-*.xml"
+          - publish: clients/java/target
+            artifact: java-target
+
+  - stage: Quality
+    displayName: SonarQube quality gate
+    dependsOn: Build
+    jobs:
+      - job: sonarqube
+        steps:
+          - checkout: self
+            fetchDepth: 0
+          - download: current
+            artifact: backend-coverage
+          - download: current
+            artifact: java-target
+          - script: |
+              mkdir -p backend/coverage clients/java/target
+              cp -r "$(Pipeline.Workspace)/backend-coverage/." backend/coverage/
+              cp -r "$(Pipeline.Workspace)/java-target/." clients/java/target/
+            displayName: Restore coverage reports
+          # Reads sonar-project.properties; sonar.qualitygate.wait=true fails this job when the gate fails.
+          - task: SonarQubePrepare@7
+            inputs:
+              SonarQube: SonarQube
+              scannerMode: cli
+              configMode: file
+              configFile: sonar-project.properties
+          - task: SonarQubeAnalyze@7
+          - task: SonarQubePublish@7
+            inputs:
+              pollingTimeoutSec: "300"
+
+  - stage: Security
+    displayName: Security gates (secrets, dependencies, IaC)
+    dependsOn: Build
+    jobs:
+      - job: secrets_and_dependencies
+        steps:
+          - checkout: self
+            fetchDepth: 0
+          - script: docker run --rm -v "$PWD":/repo zricethezav/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f git /repo --no-banner --redact
+            displayName: Secrets in git history (Gitleaks)
+          - script: |
+              (cd backend && npm audit --omit=dev --audit-level=high)
+              (cd frontend && npm audit --omit=dev --audit-level=high)
+            displayName: Production dependencies (npm audit)
+      - job: python_consumer
+        displayName: Sale events Lambda (Python, pytest)
+        steps:
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: "3.13"
+          - script: |
+              pip install pytest==9.2.0 ruff==0.17.6
+              ruff check .
+              pytest -q --junitxml=results.xml
+            workingDirectory: consumers/sale_events
+            displayName: Lint and unit tests
+          - task: PublishTestResults@2
+            condition: always()
+            inputs:
+              testResultsFormat: JUnit
+              testResultsFiles: consumers/sale_events/results.xml
+              testRunTitle: Sale events consumer (pytest)
+      - job: iac
+        steps:
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: "3.13"
+          - script: |
+              pip install cfn-lint==1.61.0 checkov==3.4.14
+              cfn-lint infra/cloudformation/*.yaml
+              checkov -d infra/cloudformation --framework cloudformation --compact --quiet
+            displayName: CloudFormation (cfn-lint, Checkov)
+
+  - stage: Integration
+    displayName: Integration, DAST, end-to-end and performance
+    dependsOn: [Quality, Security]
+    jobs:
+      - job: stack
+        timeoutInMinutes: 30
+        steps:
+          - script: make .env
+            displayName: Prepare environment (random secrets)
+          - script: docker compose --profile test run --rm --build backend-test
+            displayName: Unit and integration tests against PostgreSQL
+          - script: |
+              docker compose build backend frontend
+              for image in nekobet-backend nekobet-frontend; do
+                docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+                  aquasec/trivy:0.69.3@sha256:bcc376de8d77cfe086a917230e818dc9f8528e3c852f7b1aff648949b6258d1c \
+                  image --exit-code 1 --severity CRITICAL,HIGH --ignore-unfixed --no-progress "$image"
+              done
+            displayName: Build images and scan them (Trivy)
+          - script: docker compose up -d --wait backend frontend
+            displayName: Start the stack
+          - script: |
+              mkdir -p zap && cp .zap/rules.tsv zap/ && chmod -R a+rwX zap
+              docker run --rm --network nekobet_default -v "$PWD/zap":/zap/wrk:rw \
+                ghcr.io/zaproxy/zaproxy:2.17.0@sha256:030d3df57735dacbb83464854758e674dd9ad01d79d12a129a8e58b1fd384238 \
+                zap-baseline.py -t http://frontend:8080 -c rules.tsv
+            displayName: DAST baseline (OWASP ZAP)
+          - task: NodeTool@0
+            inputs:
+              versionSpec: $(NODE_VERSION)
+          - script: |
+              npm ci
+              npx playwright install --with-deps chromium
+              npx playwright test
+            workingDirectory: e2e
+            displayName: End-to-end acceptance tests (Playwright)
+          - task: PublishTestResults@2
+            condition: always()
+            inputs:
+              testResultsFormat: JUnit
+              testResultsFiles: e2e/results/junit.xml
+              testRunTitle: Acceptance (Playwright)
+          - script: |
+              docker run --rm --network host -v "$PWD/perf":/perf grafana/k6:1.8.3 \
+                run -e BASE_URL=$(BASE_URL) /perf/k6/sales-load.js
+            displayName: Performance test (k6)
+          - script: docker compose --profile test down -v
+            condition: always()
+            displayName: Tear down

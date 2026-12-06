@@ -1,0 +1,46 @@
+{
+  "description": "Partner API signature test vectors. Every client (TypeScript in the API, Java in clients/java) must produce exactly these strings and signatures, so the two implementations cannot drift apart.",
+  "secret": "contract-test-secret-0001",
+  "vectors": [
+    {
+      "name": "GET balance, no body",
+      "timestamp": "1761600000",
+      "method": "GET",
+      "path": "/api/partner/v1/balance",
+      "body": "",
+      "idempotencyKey": "",
+      "stringToSign": "1761600000\nGET\n/api/partner/v1/balance\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n",
+      "signature": "8b607f628ea2672db54829a96048e5e5bbe5f386f76c9ed1f672d977aa1d657e"
+    },
+    {
+      "name": "POST sale with idempotency key",
+      "timestamp": "1761600123",
+      "method": "POST",
+      "path": "/api/partner/v1/sales",
+      "body": "{\"productId\":1,\"amount\":5000,\"destination\":\"3001234567\"}",
+      "idempotencyKey": "partner-key-0001",
+      "stringToSign": "1761600123\nPOST\n/api/partner/v1/sales\n994a49d8e4987de58997743580402a6079d4f0044ae27b531a534a90755c57fd\npartner-key-0001",
+      "signature": "040bebc4998f8f4f298e09de58b9b234cc06be644e04ed57e05e3f8bcfac33da"
+    },
+    {
+      "name": "lowercase method is normalised",
+      "timestamp": "1761600456",
+      "method": "post",
+      "path": "/api/partner/v1/sales?dryRun=false",
+      "body": "{\"amount\":50000}",
+      "idempotencyKey": "partner-key-0002",
+      "stringToSign": "1761600456\nPOST\n/api/partner/v1/sales?dryRun=false\n27c5b125bc4f59e56ce17f9f347d856def407fad127d715525365818378a7996\npartner-key-0002",
+      "signature": "9a2fd3ff7907b202da9339c5bbbbfd2d797bbd6f89be67ca4da04324736c3054"
+    },
+    {
+      "name": "non-ASCII body is hashed as UTF-8",
+      "timestamp": "1761600789",
+      "method": "POST",
+      "path": "/api/partner/v1/sales",
+      "body": "{\"destination\":\"señal@correo.co\"}",
+      "idempotencyKey": "partner-key-0003",
+      "stringToSign": "1761600789\nPOST\n/api/partner/v1/sales\n47f1b0741d86555d89d485f7396db9b3e2168e7093a90f834e0ef7a6fabefa6c\npartner-key-0003",
+      "signature": "ad5c4748da5472d93117b2c075f7376d2a13eb53df6412656ec7e90d65370f88"
+    }
+  ]
+}

@@ -38,7 +38,7 @@ Everything in this repository, end to end:
 - **Live betting:** a simulated odds feed with a single leader (`pg_try_advisory_xact_lock`) for four sports, each with its own clock and scoring model: football and ice hockey (Poisson goals, three-way result, double chance, total goals, both teams to score), basketball (quarters and overtime, a normal model of points, winner and total points) and baseball (innings and extra innings, Poisson runs, winner and total runs), Server-Sent Events to the browser, `ODDS_CHANGED` when the price moved, and settlement of every market paid exactly once.
 - **Casino:** a seamless wallet whose provider callbacks are idempotent by transaction id, with rollback tombstones; five fictitious games, three of them slot machines whose reels show the outcome the provider decided.
 - **Frontend (React):** the cashier with top-ups; the sportsbook with sports and leagues, each sport's clock and score, an event page with a live tracker drawn for each sport (pitch, court, diamond or rink) and every market, bet slip and my bets; the casino lobby with an animated slot machine; the admin screens.
-- **Delivery and quality:** Docker Compose, Prometheus metrics, multi-arch images published by CI and deployed by Argo CD in [OpsCircuit](https://github.com/vzuliani97/opscircuit), 69 automated tests, CodeQL, Gitleaks and `npm audit`.
+- **Delivery and quality:** Docker Compose, Prometheus metrics, multi-arch images published by CI and deployed by Argo CD in [OpsCircuit](https://github.com/vzuliani97/opscircuit), 105 automated tests (unit, integration, contract, end-to-end acceptance in the browser, a Python Lambda) plus a k6 performance test, a SonarQube quality gate, CodeQL, Gitleaks and `npm audit`. The same gates run in GitHub Actions and in an [Azure DevOps pipeline](azure-pipelines.yml) ([details](docs/QUALITY_GATES.md)).
 
 | Problem | How NekoBet handles it | Proof |
 |---|---|---|
@@ -117,9 +117,12 @@ The admin creates points of sale, credits their balances and watches sales acros
 | Backend | Node.js 24, NestJS 11, Zod 4, JWT, bcrypt, Helmet, HMAC-SHA256, Server-Sent Events |
 | Data | PostgreSQL 16 (plain SQL with the `pg` driver, versioned migrations, advisory locks, append-only ledger) |
 | Infrastructure and DevOps | Docker multi-stage images running as non-root, Docker Compose, multi-arch images on GHCR, deployed to Kubernetes by Argo CD in [OpsCircuit](https://github.com/vzuliani97/opscircuit) |
-| CI/CD and quality | GitHub Actions (actions pinned by SHA), Jest + Supertest: 69 tests (24 unit, 45 integration against a real PostgreSQL), Dependabot |
+| CI/CD and quality | GitHub Actions (actions pinned by SHA) and Azure DevOps; Jest + Supertest: 73 tests (28 unit, 45 integration against a real PostgreSQL); Playwright: 6 end-to-end acceptance tests; JUnit: 8 tests of the Java partner client; k6 load test with pass/fail thresholds; SonarQube quality gate; Dependabot |
 | Security | CodeQL, Gitleaks, `npm audit`, Trivy image scan, OWASP ZAP baseline (DAST), SBOM and SLSA provenance, cosign keyless signing, an image-metadata check, login lockout, IP allowlist |
 | Observability | Prometheus metrics (`prom-client`), scraped by OpsCircuit |
+| AWS design (not deployed) | CloudFormation: EventBridge bus and rule to SQS with a dead-letter queue, the Python Lambda and its DynamoDB ledger, all encrypted with a customer managed KMS key; validated by cfn-lint and Checkov in CI |
+| Partner client | Java 17, JDK only (`javax.crypto`, `java.net.http`), JUnit 4 |
+| Sale events consumer (not deployed) | Python 3.13 AWS Lambda: SQS to a DynamoDB ledger, exactly once with conditional transactions, partial batch failures; pytest: 18 tests |
 
 ## Architecture
 
@@ -171,6 +174,13 @@ make up                  # or: docker compose up --build
 
 ```bash
 make test        # whole suite in containers, against a disposable PostgreSQL
+```
+
+```bash
+cd e2e && npx playwright test                       # acceptance tests, against `make up` on :8081
+k6 run perf/k6/sales-load.js                         # load test, same stack
+cd clients/java && mvn verify                        # Java client and contract vectors
+cd consumers/sale_events && pytest                    # Python Lambda (sale events to DynamoDB)
 ```
 
 Highlights: 70-way concurrency on balance and idempotency, refunds exactly once, timeout leaves the sale `PENDING`, every HMAC failure mode, role and tenant isolation (a cashier never sees another store), metrics exported from startup. Betting and casino: odds-changed refusal with no money moved, ten racing bets accepted only up to the balance, settlement paid once, a feed tick that ends and settles a match, the SSE stream, signed wallet callbacks applied once, and a rollback that overtakes its debit.

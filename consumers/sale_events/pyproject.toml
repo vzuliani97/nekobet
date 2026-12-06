@@ -1,0 +1,12 @@
+[project]
+name = "nekobet-sale-events"
+version = "1.0.0"
+description = "AWS Lambda that applies NekoBet sale events from SQS to a DynamoDB ledger exactly once"
+requires-python = ">=3.12"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120

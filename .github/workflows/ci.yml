@@ -81,6 +81,43 @@ jobs:
           docker run --rm --network nekobet_default -v "$PWD/zap":/zap/wrk:rw \
             ghcr.io/zaproxy/zaproxy:2.17.0@sha256:030d3df57735dacbb83464854758e674dd9ad01d79d12a129a8e58b1fd384238 \
             zap-baseline.py -t http://frontend:8080 -c rules.tsv
+      # Before the assessment's attacks, so nothing they change (balances, failed logins) affects these results.
+      # Acceptance criteria of the cashier and admin flows, end to end in a real browser (Playwright).
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: e2e/package-lock.json
+      - name: End-to-end acceptance tests (Playwright)
+        working-directory: e2e
+        env:
+          BASE_URL: http://localhost:8081
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+          npx playwright test
+      - name: Keep the Playwright report
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: playwright-report
+          path: e2e/playwright-report
+          retention-days: 7
+      # Load test of the sale flow: 20 sales per second plus concurrent retries for 30 s. The thresholds in the
+      # script (errors < 1%, p95 < 500 ms, no duplicate sale, balance still matches the ledger) fail the build.
+      - uses: grafana/setup-k6-action@c47136d33d365efbeb9ae7266908b5dcf98cdece # v1.3.0
+      - name: Performance test (k6)
+        env:
+          BASE_URL: http://localhost:8081
+        run: k6 run --summary-export k6-summary.json perf/k6/sales-load.js
+      - name: Keep the k6 summary
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: k6-summary
+          path: k6-summary.json
+          if-no-files-found: ignore
+          retention-days: 14
       # The attacks of the security assessment (github.com/vzuliani97/applied-cybersecurity) run against
       # this stack, so a change that reopens a finding fails here, before merge, not in the weekly run.
       # Its main is used on purpose: it is my own public repo, and this job has a read-only token.
@@ -101,11 +138,104 @@ jobs:
         if: always()
         run: docker compose --profile test down -v
 
+  java-client:
+    name: Java partner client (JUnit, contract vectors)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: clients/java
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: maven
+      # The tests read backend/test/contracts/partner-signature-vectors.json, the same vectors the API's
+      # unit tests check, so the Java signer and the TypeScript verifier cannot drift apart.
+      - run: mvn -B -ntp verify
+
+  sale-events-consumer:
+    name: Sale events Lambda (Python, pytest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    defaults:
+      run:
+        working-directory: consumers/sale_events
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - run: pip install pytest==9.2.0 ruff==0.17.6
+      - name: Lint
+        run: ruff check .
+      # Exactly-once ledger updates, poison messages and partial batch failures against a fake DynamoDB.
+      - name: Unit tests
+        run: pytest -q
+
+  iac:
+    name: CloudFormation (cfn-lint, Checkov)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - run: pip install cfn-lint==1.61.0 checkov==3.4.14
+      - name: Lint the templates against the CloudFormation spec
+        run: cfn-lint infra/cloudformation/*.yaml
+      - name: Security misconfigurations (encryption, key rotation, least privilege)
+        run: checkov -d infra/cloudformation --framework cloudformation --compact --quiet
+
+  sonarqube:
+    name: SonarQube quality gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: [backend, java-client]
+    env:
+      SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+      SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL || 'https://sonarcloud.io' }}
+    steps:
+      - name: Skip when no SonarQube token is configured
+        if: env.SONAR_TOKEN == ''
+        run: echo "::notice::Set the SONAR_TOKEN secret (and SONAR_HOST_URL variable for a self-hosted SonarQube) to enable the quality gate."
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: env.SONAR_TOKEN != ''
+        with:
+          fetch-depth: 0 # blame data, so the gate can tell new code from old
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: env.SONAR_TOKEN != ''
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - name: Unit test coverage (backend)
+        if: env.SONAR_TOKEN != ''
+        working-directory: backend
+        run: npm ci && npx jest --selectProjects unit --coverage --coverageReporters=lcov
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        if: env.SONAR_TOKEN != ''
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: maven
+      - name: Unit test coverage (Java client)
+        if: env.SONAR_TOKEN != ''
+        working-directory: clients/java
+        run: mvn -B -ntp verify
+      # sonar.qualitygate.wait=true (sonar-project.properties): this step fails when the gate fails.
+      - name: Analyse and wait for the quality gate
+        if: env.SONAR_TOKEN != ''
+        uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
+
   publish:
     name: Publish images to GHCR
     # Only after every check passed, and only for main: these images are what Argo CD deploys.
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [backend, frontend, integration]
+    needs: [backend, frontend, integration, java-client, iac, sale-events-consumer]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
