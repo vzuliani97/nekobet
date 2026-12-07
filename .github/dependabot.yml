@@ -42,3 +42,6 @@ updates:
       # Stay on the Node.js LTS line; odd-numbered majors are not LTS.
       - dependency-name: node
         update-types: ["version-update:semver-major"]
+  - package-ecosystem: pip
+    directory: /requirements
+    schedule: { interval: weekly }

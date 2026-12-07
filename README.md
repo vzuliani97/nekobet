@@ -2,6 +2,7 @@
 
 *Formerly AtomicTrail, and before that the PayPoint repository.*
 
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/vzuliani97/nekobet/badge)](https://scorecard.dev/viewer/?uri=github.com/vzuliani97/nekobet)
 [![CI](https://github.com/vzuliani97/nekobet/actions/workflows/ci.yml/badge.svg)](https://github.com/vzuliani97/nekobet/actions/workflows/ci.yml)
 [![CodeQL](https://github.com/vzuliani97/nekobet/actions/workflows/codeql.yml/badge.svg)](https://github.com/vzuliani97/nekobet/actions/workflows/codeql.yml)
 
