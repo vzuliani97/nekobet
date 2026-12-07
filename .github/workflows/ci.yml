@@ -168,7 +168,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
-      - run: pip install --require-hashes -r requirements/tests.txt
+      - run: pip install --require-hashes -r "${{ github.workspace }}/requirements/tests.txt"
       - name: Lint
         run: ruff check .
       # Exactly-once ledger updates, poison messages and partial batch failures against a fake DynamoDB.
@@ -184,7 +184,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
-      - run: pip install --require-hashes -r requirements/iac.txt
+      - run: pip install --require-hashes -r "${{ github.workspace }}/requirements/iac.txt"
       - name: Lint the templates against the CloudFormation spec
         run: cfn-lint infra/cloudformation/*.yaml
       - name: Security misconfigurations (encryption, key rotation, least privilege)
